@@ -348,6 +348,8 @@ do
       # cross-process work inside a syscall callback so the emulator's own allocations
       # while it invalidates code are not reported back to it
       "arm64ec/dlls_ntdll_unix_virtual_c_report_emulated_code_write.patch"
+      # Synapse Forge: share page-misaligned PE images (msedge.dll) through a layout cache
+      "common/dlls_ntdll_unix_virtual_c_image_layout_cache.patch"
       "arm64ec/dlls_ntdll_signal_arm64ec_c_cross_process_work_callback.patch"
 
       # recycle private unnamed semaphores on close/create without a server round trip

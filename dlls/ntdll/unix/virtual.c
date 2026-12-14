@@ -3254,125 +3254,6 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 
 
 /***********************************************************************
- *           Image layout cache (Synapse Forge)
- *
- * A PE file whose sections are not page-aligned in the file (FileAlignment 0x200)
- * cannot be mmap()ed section by section, so map_file_into_view() falls back to
- * pread() and every process gets its own private copy of the whole image.  For
- * large DLLs loaded by many processes (msedge.dll in every WebView2 process) this
- * costs hundreds of MB per process.
- *
- * When the image's base name is listed in WINE_IMAGE_LAYOUT_CACHE (comma separated,
- * case-insensitive, "*" for any image), the sections are copied once into a cache
- * file laid out like the image in memory (section data at its RVA), and every
- * process maps that file instead.  The pages then live in the page cache, are
- * shared between processes and can be dropped and re-read under memory pressure.
- * The original file is never written.  Cache files are keyed by device, inode,
- * size and modification time of the original and live in
- * WINE_IMAGE_LAYOUT_CACHE_DIR (default: <prefix>/.image-layout-cache).
- */
-static BOOL layout_cache_wanted( const UNICODE_STRING *nt_name )
-{
-    const char *list = getenv( "WINE_IMAGE_LAYOUT_CACHE" );
-    const WCHAR *name, *end;
-    size_t len;
-
-    if (!list || !*list || !nt_name || !nt_name->Buffer) return FALSE;
-    end = nt_name->Buffer + nt_name->Length / sizeof(WCHAR);
-    for (name = end; name > nt_name->Buffer && name[-1] != '\\' && name[-1] != '/'; name--) ;
-    len = end - name;
-
-    while (*list)
-    {
-        const char *p = list;
-        size_t n, i;
-
-        while (*p && *p != ',') p++;
-        n = p - list;
-        if (n == 1 && list[0] == '*') return TRUE;
-        if (n == len)
-        {
-            for (i = 0; i < n; i++)
-                if (towupper( (unsigned char)list[i] ) != towupper( name[i] )) break;
-            if (i == n) return TRUE;
-        }
-        list = *p ? p + 1 : p;
-    }
-    return FALSE;
-}
-
-static int open_layout_cache( int fd, const struct stat *st, const IMAGE_SECTION_HEADER *sec,
-                              unsigned int nb_sections, SIZE_T total_size, SIZE_T align_mask )
-{
-    static const SIZE_T sector_align = 0x1ff;
-    const char *dir = getenv( "WINE_IMAGE_LAYOUT_CACHE_DIR" );
-    char path[1024], tmp[1100];
-    struct stat cst;
-    char *buf = NULL;
-    unsigned int i;
-    int cfd;
-
-    if (dir && *dir) snprintf( path, sizeof(path), "%s", dir );
-    else if (config_dir) snprintf( path, sizeof(path), "%s/.image-layout-cache", config_dir );
-    else return -1;
-    mkdir( path, 0700 );
-    snprintf( path + strlen(path), sizeof(path) - strlen(path), "/%llx-%llx-%llx-%llx.img",
-              (unsigned long long)st->st_dev, (unsigned long long)st->st_ino,
-              (unsigned long long)st->st_size, (unsigned long long)st->st_mtime );
-
-    if ((cfd = open( path, O_RDONLY | O_CLOEXEC )) != -1)
-    {
-        if (!fstat( cfd, &cst ) && (SIZE_T)cst.st_size == total_size) return cfd;
-        close( cfd );
-    }
-
-    snprintf( tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid() );
-    if ((cfd = open( tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) == -1) return -1;
-    if (ftruncate( cfd, total_size )) goto failed;
-
-    for (i = 0; i < nb_sections; i++)
-    {
-        SIZE_T map_size, file_start, file_size, done;
-
-        if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) && (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
-            continue;
-        if (!sec[i].PointerToRawData) continue;
-        map_size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData,
-                               align_mask );
-        file_start = sec[i].PointerToRawData & ~sector_align;
-        file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
-        if (file_size > map_size) file_size = map_size;
-        if (!file_size) continue;
-        if (sec[i].VirtualAddress + file_size > total_size) goto failed;
-        if (file_start + file_size > (SIZE_T)st->st_size) file_size = st->st_size - file_start;
-        if (!(buf = realloc( buf, file_size ))) goto failed;
-        for (done = 0; done < file_size; )
-        {
-            ssize_t r = pread( fd, buf + done, file_size - done, file_start + done );
-            if (r <= 0) goto failed;
-            done += r;
-        }
-        for (done = 0; done < file_size; )
-        {
-            ssize_t w = pwrite( cfd, buf + done, file_size - done, sec[i].VirtualAddress + done );
-            if (w <= 0) goto failed;
-            done += w;
-        }
-    }
-    free( buf );
-    if (rename( tmp, path )) { unlink( tmp ); close( cfd ); return -1; }
-    TRACE_(module)( "created layout cache %s\n", path );
-    return cfd;
-
-failed:
-    free( buf );
-    close( cfd );
-    unlink( tmp );
-    return -1;
-}
-
-
-/***********************************************************************
  *           map_image_into_view
  *
  * Map an executable (PE format) image into an existing view.
@@ -3395,7 +3276,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
-    int layout_fd = -1;
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
 
@@ -3452,12 +3332,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         goto done;
     }
 
-
-    /* sections that are not page-aligned in the file would be read() into private memory:
-     * map them from a shared layout cache instead if this image is listed */
-    if (!removable && (nt->OptionalHeader.FileAlignment & host_page_mask) &&
-        layout_cache_wanted( nt_name ))
-        layout_fd = open_layout_cache( fd, &st, sec, nt->FileHeader.NumberOfSections, total_size, align_mask );
 
     /* map all the sections */
 
@@ -3525,18 +3399,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         /* Note: if the section is not aligned properly map_file_into_view will magically
          *       fall back to read(), so we don't need to check anything here.
          */
-        if (layout_fd != -1)
-        {
-            if (map_file_into_view( view, layout_fd, sec[i].VirtualAddress, file_size, sec[i].VirtualAddress,
-                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE ) != STATUS_SUCCESS)
-            {
-                ERR_(module)( "Could not map %s section %.8s from layout cache\n",
-                              debugstr_us(nt_name), sec[i].Name );
-                goto done;
-            }
-            continue;  /* the cache file already holds zeros after the section data */
-        }
-
         end = file_start + file_size;
         if (sec[i].PointerToRawData >= st.st_size ||
             end > ((st.st_size + sector_align) & ~sector_align) ||
@@ -3634,7 +3496,6 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     status = STATUS_SUCCESS;
 
 done:
-    if (layout_fd != -1) close( layout_fd );
     free( sections );
     return status;
 }

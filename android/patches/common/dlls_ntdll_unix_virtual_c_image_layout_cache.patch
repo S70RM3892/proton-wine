@@ -1,0 +1,231 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3296,6 +3296,162 @@
+ 
+ 
+ /***********************************************************************
++ *           Image layout cache (Synapse Forge)
++ *
++ * A PE file whose sections are not page-aligned in the file (FileAlignment 0x200)
++ * cannot be mmap()ed section by section, and on Android every PE image is read()
++ * into anonymous memory anyway (force_anon, for strict W^X).  Each process then
++ * holds a private copy of every page of the image.  For a large DLL such as
++ * msedge.dll (~260 MB of code) that memory can only go to zram.
++ *
++ * When the image's base name is listed in WINE_IMAGE_LAYOUT_CACHE (comma separated,
++ * case-insensitive, "*" for any image), its sections are copied once into a cache
++ * file laid out like the image in memory (section data at its RVA) and already
++ * relocated for the address the image gets, and the sections are mapped from that
++ * file.  Pages are then only read when touched, are shared between processes and
++ * can be dropped under memory pressure.  Because the cache is already relocated,
++ * nothing writes to the code pages, so they never need execmod on Android.
++ * The original file is never written.  Cache files are keyed by device, inode,
++ * size and modification time of the original and by the load address, and live in
++ * WINE_IMAGE_LAYOUT_CACHE_DIR (default: <prefix>/.image-layout-cache).
++ */
++static BOOL layout_cache_wanted( const UNICODE_STRING *nt_name )
++{
++    const char *list = getenv( "WINE_IMAGE_LAYOUT_CACHE" );
++    const WCHAR *name, *end;
++    size_t len;
++
++    if (!list || !*list || !nt_name || !nt_name->Buffer) return FALSE;
++    end = nt_name->Buffer + nt_name->Length / sizeof(WCHAR);
++    for (name = end; name > nt_name->Buffer && name[-1] != '\\' && name[-1] != '/'; name--) ;
++    len = end - name;
++
++    while (*list)
++    {
++        const char *p = list;
++        size_t n, i;
++
++        while (*p && *p != ',') p++;
++        n = p - list;
++        if (n == 1 && list[0] == '*') return TRUE;
++        if (n == len)
++        {
++            for (i = 0; i < n; i++)
++                if (towupper( (unsigned char)list[i] ) != towupper( name[i] )) break;
++            if (i == n) return TRUE;
++        }
++        list = *p ? p + 1 : p;
++    }
++    return FALSE;
++}
++
++static int open_layout_cache( int fd, const struct stat *st, const IMAGE_NT_HEADERS *nt,
++                              const IMAGE_SECTION_HEADER *sec, SIZE_T total_size, SIZE_T align_mask,
++                              ULONG_PTR load_base, INT_PTR delta )
++{
++    static const SIZE_T sector_align = 0x1ff;
++    const char *dir = getenv( "WINE_IMAGE_LAYOUT_CACHE_DIR" );
++    const IMAGE_DATA_DIRECTORY *reloc_dir = NULL;
++    char path[1024], tmp[1100];
++    struct stat cst;
++    char *buf = NULL, *map;
++    unsigned int i;
++    int cfd;
++
++    if (dir && *dir) snprintf( path, sizeof(path), "%s", dir );
++    else if (config_dir) snprintf( path, sizeof(path), "%s/.image-layout-cache", config_dir );
++    else return -1;
++    mkdir( path, 0700 );
++    snprintf( path + strlen(path), sizeof(path) - strlen(path), "/%llx-%llx-%llx-%llx-%llx.img",
++              (unsigned long long)st->st_dev, (unsigned long long)st->st_ino,
++              (unsigned long long)st->st_size, (unsigned long long)st->st_mtime,
++              (unsigned long long)load_base );
++
++    if ((cfd = open( path, O_RDONLY | O_CLOEXEC )) != -1)
++    {
++        if (!fstat( cfd, &cst ) && (SIZE_T)cst.st_size == total_size) return cfd;
++        close( cfd );
++    }
++
++    snprintf( tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid() );
++    if ((cfd = open( tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) == -1) return -1;
++    if (ftruncate( cfd, total_size )) goto failed;
++
++    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++    {
++        SIZE_T map_size, file_start, file_size, done;
++
++        if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) && (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
++            goto failed;  /* not handled here */
++        if (!sec[i].PointerToRawData) continue;
++        map_size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData,
++                               align_mask );
++        file_start = sec[i].PointerToRawData & ~sector_align;
++        file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
++        if (file_size > map_size) file_size = map_size;
++        if (!file_size) continue;
++        if (sec[i].VirtualAddress + file_size > total_size) goto failed;
++        if (file_start >= (SIZE_T)st->st_size) goto failed;
++        if (file_start + file_size > (SIZE_T)st->st_size) file_size = st->st_size - file_start;
++        if (!(buf = realloc( buf, file_size ))) goto failed;
++        for (done = 0; done < file_size; )
++        {
++            ssize_t r = pread( fd, buf + done, file_size - done, file_start + done );
++            if (r <= 0) goto failed;
++            done += r;
++        }
++        for (done = 0; done < file_size; )
++        {
++            ssize_t w = pwrite( cfd, buf + done, file_size - done, sec[i].VirtualAddress + done );
++            if (w <= 0) goto failed;
++            done += w;
++        }
++    }
++    free( buf );
++    buf = NULL;
++
++    if (delta)
++    {
++        if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
++        {
++            const IMAGE_NT_HEADERS64 *nt64 = (const IMAGE_NT_HEADERS64 *)nt;
++            if (nt64->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC)
++                reloc_dir = &nt64->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
++        }
++        else
++        {
++            const IMAGE_NT_HEADERS32 *nt32 = (const IMAGE_NT_HEADERS32 *)nt;
++            if (nt32->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC)
++                reloc_dir = &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
++        }
++        if (reloc_dir && reloc_dir->Size)
++        {
++            IMAGE_BASE_RELOCATION *rel, *end;
++
++            if (reloc_dir->VirtualAddress + reloc_dir->Size > total_size) goto failed;
++            map = mmap( NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0 );
++            if (map == MAP_FAILED) goto failed;
++            rel = (IMAGE_BASE_RELOCATION *)(map + reloc_dir->VirtualAddress);
++            end = (IMAGE_BASE_RELOCATION *)((char *)rel + reloc_dir->Size);
++            while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
++                rel = process_relocation_block( map + rel->VirtualAddress, rel, delta );
++            munmap( map, total_size );
++            if (!rel) goto failed;
++        }
++    }
++
++    if (rename( tmp, path )) goto failed;
++    TRACE_(module)( "created layout cache %s\n", path );
++    return cfd;
++
++failed:
++    free( buf );
++    close( cfd );
++    unlink( tmp );
++    return -1;
++}
++
++/***********************************************************************
+  *           map_image_into_view
+  *
+  * Map an executable (PE format) image into an existing view.
+@@ -3318,6 +3474,8 @@
+     SIZE_T header_size, header_map_size, total_size = view->size;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
++    int layout_fd = -1;
++    BOOL file_removable = removable;
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
+ 
+@@ -3375,6 +3533,19 @@
+     }
+ 
+ 
++    /* use the shared layout cache for listed images whose sections cannot be mapped from the file */
++    /* only when the image sits at the address it was relocated for, so nothing else relocates it later */
++    if (!file_removable && (nt->OptionalHeader.FileAlignment & host_page_mask) &&
++        (ULONG_PTR)ptr == (image_info->map_addr ? image_info->map_addr : image_info->base) &&
++        layout_cache_wanted( nt_name ))
++    {
++        ULONG_PTR load_base = (ULONG_PTR)ptr;
++        layout_fd = open_layout_cache( fd, &st, nt, sec, total_size, align_mask, load_base,
++                                       image_info->map_addr ? image_info->map_addr - image_info->base : 0 );
++        if (layout_fd != -1)
++            TRACE_(module)( "mapping %s from layout cache\n", debugstr_us(nt_name) );
++    }
++
+     /* map all the sections */
+ 
+     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
+@@ -3443,6 +3614,19 @@
+         /* Note: if the section is not aligned properly map_file_into_view will magically
+          *       fall back to read(), so we don't need to check anything here.
+          */
++        if (layout_fd != -1)
++        {
++            /* the cache holds zeros after the section data, and is already relocated */
++            if (map_file_into_view( view, layout_fd, sec[i].VirtualAddress, file_size, sec[i].VirtualAddress,
++                                    VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY, FALSE, FALSE ) != STATUS_SUCCESS)
++            {
++                ERR_(module)( "Could not map %s section %.8s from layout cache\n",
++                              debugstr_us(nt_name), sec[i].Name );
++                goto done;
++            }
++            continue;
++        }
++
+         end = file_start + file_size;
+         if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+@@ -3500,7 +3684,7 @@
+         else
+             ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
+ 
+-        if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
++        if (layout_fd == -1 && (dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
+         {
+             IMAGE_BASE_RELOCATION *rel = (IMAGE_BASE_RELOCATION *)(ptr + dir->VirtualAddress);
+             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+@@ -3540,6 +3724,7 @@
+     status = STATUS_SUCCESS;
+ 
+ done:
++    if (layout_fd != -1) close( layout_fd );
+     free( sections );
+     return status;
+ }
